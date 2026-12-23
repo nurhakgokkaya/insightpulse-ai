@@ -1,0 +1,140 @@
+name: Build Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements-desktop.txt
+
+      - name: Install desktop Python dependencies
+        run: pip install -r backend/requirements-desktop.txt
+
+      - name: Build InsightPulseAI.exe with PyInstaller
+        run: pyinstaller --clean --noconfirm backend/insightpulse.spec
+
+      - name: Smoke-test InsightPulseAI.exe on Windows
+        shell: pwsh
+        run: |
+          $exePath = Resolve-Path "dist\InsightPulseAI.exe"
+          $sizeMb = [Math]::Round((Get-Item $exePath).Length / 1MB, 2)
+          Write-Host "Built $exePath ($sizeMb MB)"
+
+          $smokeDb = Join-Path $env:TEMP "insightpulse_smoke.db"
+          if (Test-Path $smokeDb) { Remove-Item $smokeDb -Force }
+
+          $env:INSIGHTPULSE_NO_BROWSER = "1"
+          $env:INSIGHTPULSE_PORT = "8766"
+          $env:DATABASE_URL = "sqlite:///$($smokeDb -replace '\\', '/')"
+
+          $proc = Start-Process -FilePath $exePath -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              if ($proc.HasExited) {
+                throw "InsightPulseAI.exe exited unexpectedly with code $($proc.ExitCode)"
+              }
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/health" -TimeoutSec 2
+                if ($health.status -eq "ok") {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                # still booting
+              }
+            }
+
+            if (-not $ready) {
+              throw "Timed out waiting for InsightPulseAI.exe /api/health"
+            }
+
+            $html = (Invoke-WebRequest -Uri "http://127.0.0.1:8766/" -UseBasicParsing -TimeoutSec 5).Content
+            if ($html -notmatch "<title>InsightPulse") {
+              throw "Root SPA did not return expected InsightPulse title"
+            }
+
+            $sampleBody = @{ sample_id = "ecommerce-tr" } | ConvertTo-Json
+            $ds = Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/datasets/sample" -Method Post -ContentType "application/json" -Body $sampleBody -TimeoutSec 15
+            if ($ds.row_count -lt 10) {
+              throw "Sample import returned unexpected row count"
+            }
+
+            $qBody = @{ question = "Bölge bazında toplam gelir"; lang = "tr" } | ConvertTo-Json
+            $analysis = Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/datasets/$($ds.id)/query" -Method Post -ContentType "application/json" -Body ([System.Text.Encoding]::UTF8.GetBytes($qBody)) -TimeoutSec 15
+            if (-not $analysis.result_rows -or $analysis.result_rows.Count -lt 1) {
+              throw "Query returned no rows"
+            }
+
+            $report = Invoke-RestMethod -Uri "http://127.0.0.1:8766/api/datasets/$($ds.id)/report?lang=tr" -Method Post -TimeoutSec 15
+            if (-not $report.kpis -or $report.kpis.Count -lt 2) {
+              throw "Executive report missing KPIs"
+            }
+
+            Write-Host "Smoke test PASSED: health OK, UI OK, rows=$($ds.row_count), groups=$($analysis.result_rows.Count), kpis=$($report.kpis.Count)"
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $smokeDb) { Remove-Item $smokeDb -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Upload InsightPulseAI.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InsightPulseAI-Windows
+          path: dist/InsightPulseAI.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = @"
+          ### InsightPulse AI $tag — Windows Standalone Executable
+
+          Download **InsightPulseAI.exe** below and double-click to launch — no Python, Node.js, or Docker installation required. It starts a local analytics server and opens automatically in your browser.
+
+          - Local datasets and analyses are stored under ``%LOCALAPPDATA%\InsightPulseAI\insightpulse.db``
+          - Works immediately in **Smart SQL Mode** (zero API key required)
+          - Optionally add a session Gemini API key in **Settings / Yanıt Modu** for **Gemini 4** NL-to-SQL and insights
+          - Close the console window (or press ``Ctrl+C``) to exit cleanly
+
+          *(Because this binary is unsigned, Windows SmartScreen may show a warning on first launch — click **More info / Ek bilgi** → **Run anyway / Yine de çalıştır**.)*
+          "@
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/InsightPulseAI.exe --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag dist/InsightPulseAI.exe --title "InsightPulse AI $tag (Windows .exe)" --notes $notes --repo $env:GITHUB_REPOSITORY
+          }

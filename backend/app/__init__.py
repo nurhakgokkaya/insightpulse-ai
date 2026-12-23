@@ -1,0 +1,1 @@
+"""InsightPulse AI backend package."""
